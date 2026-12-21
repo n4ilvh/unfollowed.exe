@@ -166,6 +166,19 @@ document.getElementById("toolsBtn").addEventListener("click", () => {
 // HELP SCREEN
 document.getElementById("helpBtn").addEventListener("click", () => {
   document.getElementById("helpView").style.display = "block";
+  chrome.storage.local.get(["scanDiagnostics", "scanStatus"], ({scanDiagnostics: d, scanStatus}) => {
+    const output = document.getElementById("scanDiagnostics");
+    const lines = ["v" + chrome.runtime.getManifest().version];
+    if (d) {
+      lines.push(d.mode + " · " + scanStatus, d.state);
+      if (d.steps) lines.push(
+        d.layout + " · " + d.width + "px · " + (d.hidden ? "background" : "visible"),
+        "Scroll moves: " + d.moved + " in " + d.steps + " checks",
+        "Last move: " + d.position + " / " + d.range + "px (" + (d.overflow || "none") + ")"
+      );
+    } else lines.push("No recent scan.");
+    output.textContent = lines.join("\n");
+  });
   document.getElementById("mainView").style.display = "none";
   document.getElementById("toolsView").style.display = "none";
   document.getElementById("compareView").style.display = "none";
@@ -474,6 +487,7 @@ function initializeProgressBar() {
 function updateProgress(scanned, total, mode) {
   const progressText = document.getElementById("progressText");
   const progressBar = document.getElementById("progressBar");
+  const scannerText = document.getElementById("scannerText");
 
   if (!progressText || !progressBar) return;
 
@@ -497,12 +511,16 @@ function updateProgress(scanned, total, mode) {
 
   // Say which list is being scanned so the automatic Following -> Followers
   // hand-off is visible.
-  const label = mode ? `${mode[0].toUpperCase()}${mode.slice(1)} - ` : "";
+  const label = mode ? `${mode[0].toUpperCase()}${mode.slice(1)}` : "";
 
   progressText.textContent =
     total > 0
-      ? `${label}Scanned: ${scanned} of ${total} (${percent}%)`
-      : `${label}Scanned: ${scanned} users`;
+      ? `Scanned: ${scanned} of ${total} (${percent}%)`
+      : `Scanned: ${scanned} users`;
+
+  scannerText.textContent = `Scanning your ${label}...`;
+
+  
 }
 
 function downloadCSV(data) {

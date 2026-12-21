@@ -1,4 +1,12 @@
-let scrollInterval;
+let scanning = false;
+let diagnostics;
+const MODAL = '[role="dialog"], [aria-modal="true"], dialog[open]';
+function visible(node) {
+  if (getComputedStyle(node).visibility === "hidden") return false;
+  if (node.getClientRects().length) return true;
+  return getComputedStyle(node).display === "contents" && Array.from(node.children).some(visible);
+}
+let openedListPath = null;
 let scanGeneration = 0;
 const followers = new Set();
 const following = new Set();
@@ -42,16 +50,16 @@ try {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.command === "openList") {
-    openListAndWait(message.mode).then((result) => {
-      sendResponse(result);
-    });
+    const request = ++scanGeneration;
+    scanning = false;
+    openListAndWait(message.mode, request).then(sendResponse, () =>
+      sendResponse({ success: false, reason: "Could not open the Instagram list." }));
     return true;
   }
 
   if (message.command === "cancelScan") {
     scanGeneration++;
-    clearInterval(scrollInterval);
-    scrollInterval = null;
+    scanning = false;
     closeDialog().catch(() => {});
     sendResponse?.({ ok: true });
     return;
@@ -76,70 +84,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     console.log("Scrolling started for mode:", currentMode);
 
-    if (scrollInterval) {
-      clearInterval(scrollInterval);
-      scrollInterval = null;
-    }
-
-    scrollInterval = setInterval(() => {
-      const scrollable = findScrollableParent(getElementAtCenter());
-
-      if (!scrollable) return;
-
-      scrollable.scrollBy(0, 500);
-
-      // Give Instagram time to render newly loaded users
-      setTimeout(() => {
-        if (!scrollInterval || generation !== scanGeneration) return; // scan cancelled
-
-        collectUsernames();
-
-        const currentScannedCount =
-          currentMode === "followers"
-            ? followers.size
-            : following.size;
-
-        // Check whether we're still discovering new users
-        if (currentScannedCount === lastScannedCount) {
-          stuckCount++;
-        } else {
-          stuckCount = 0;
-          lastScannedCount = currentScannedCount;
-          lastGrowthAt = Date.now();
-        }
-
-        const detectedTotal = getExpectedTotal(currentMode);
-
-        console.log(
-          `[unfollowed.exe] ${currentMode}: ${currentScannedCount}/${detectedTotal}, no progress: ${stuckCount}`
-        );
-
-        // Only finish if we've reached Instagram's reported total
-        // OR we've been unable to discover anything for a long time.
-        if (
-          detectedTotal > 0 &&
-          currentScannedCount >= detectedTotal
-        ) {
-          finishScan(true);
-          return;
-        }
-
-        // The header count can lag behind Instagram's actual list. After a
-        // sustained period with no new usernames, accept a near-complete list
-        // and mark it approximate instead of throwing it away.
-        if (Date.now() - lastGrowthAt >= STALL_TIMEOUT_MS) {
-          const hasUsers = currentScannedCount > 0;
-          const completeness = detectedTotal > 0
-            ? currentScannedCount / detectedTotal
-            : 0;
-          const acceptable = hasUsers && detectedTotal > 0 &&
-            completeness >= MIN_COMPLETENESS;
-          console.log(`[unfollowed.exe] ${currentMode} idle for ${STALL_TIMEOUT_MS / 1000}s; ` +
-            `${currentScannedCount}/${detectedTotal} (${Math.round(completeness * 100)}%).`);
-          finishScan(acceptable, acceptable && currentScannedCount !== detectedTotal);
-        }
-      }, 500);
-    }, 700);
+    diagnostics = { steps: 0, moved: 0, position: 0, range: 0, state: "Starting" };
+    scanning = true;
+    runScan(generation).catch(error => {
+      if (generation !== scanGeneration) return;
+      scanning = false;
+      console.error("List scan failed", error);
+      chrome.runtime.sendMessage({command: "scanError", error: "Could not scroll the list. Refresh Instagram and try again."});
+    });
 
     sendResponse?.({ status: "scrolling started" });
   }
@@ -147,8 +99,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.command === "stopScrolling") {
     scanGeneration++;
     console.log("Scrolling stopped");
-    clearInterval(scrollInterval);
-    scrollInterval = null;
+    scanning = false;
 
     chrome.runtime.sendMessage({
       command: "usernamesCollected",
@@ -193,16 +144,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Tries several strategies to find the clickable element that opens the
 // followers/following overlay. Returns the element, or null.
-function findListTrigger(mode) {
+function findListTrigger(mode, scope = Array.from(document.querySelectorAll('main, [role="main"]')).find(visible) || document) {
   const isUsable = (el) => {
-    if (el.closest('[role="dialog"]')) return false; // ignore dialog remnants
+    if (el.closest(MODAL)) return false; // ignore dialog remnants
     if (el.offsetParent === null && getComputedStyle(el).position !== "fixed") {
       return false; // not actually visible/rendered
     }
     return true;
   };
 
-  const scope = document.querySelector("header") || document;
+
 
   // Strategy 1/2: real hrefs, kept as a cheap first try in case Instagram
   // ever brings semantic links back. Harmless if they don't match.
@@ -235,10 +186,10 @@ function findListTrigger(mode) {
 
     const text = (candidate.textContent || "").trim();
 
-    if (text.length > 0 && text.length < 40 && textRegex.test(text)) {
+    if (text.length > 0 && text.length < 40 && /\d/.test(text) && textRegex.test(text)) {
       const hasMatchingChild = Array.from(
         candidate.querySelectorAll("span, div, a, button, li")
-      ).some((child) => textRegex.test((child.textContent || "").trim()));
+      ).some(child => /\d/.test(child.textContent) && textRegex.test(child.textContent.trim()));
 
       if (!hasMatchingChild) {
         const clickable =
@@ -253,20 +204,14 @@ function findListTrigger(mode) {
 
   if (bestMatch) return bestMatch;
 
-  const allHeaderLinks = Array.from(scope.querySelectorAll("a")).map((a) => ({
-    href: a.getAttribute("href"),
-    text: (a.textContent || "").trim().slice(0, 40)
-  }));
-  console.log(`[unfollowed.exe] Could not find "${mode}" trigger. Header links seen:`, allHeaderLinks);
-
-  return null;
+  return scope === document ? null : findListTrigger(mode, document);
 }
 
 // Polls for the trigger (header can render after initial page load),
 // clicks it once found, then waits for the dialog to appear. Retries the
 // click a couple of times in case the first click lands before handlers
 // are attached.
-async function openListAndWait(mode, timeout = 15000) {
+async function openListAndWait(mode, request, timeout = 15000) {
   // If any dialog is already open (a leftover list, a notifications prompt)
   // waitForDialog() below would instantly "succeed" on it and we'd scan the
   // wrong list under the wrong label. Start from a known-clean page.
@@ -284,16 +229,17 @@ async function openListAndWait(mode, timeout = 15000) {
   let trigger = null;
 
   while (Date.now() - start < timeout) {
+    if (request !== scanGeneration) return { success: false };
     trigger = findListTrigger(mode);
     if (trigger) break;
     await sleep(300);
   }
 
   if (!trigger) {
-    console.log(`Couldn't find the "${mode}" link on this page. Check the console for a list of header links seen.`);
+    console.log(`Couldn't find the "${mode}" link on this page. Return to your profile and refresh Instagram.`);
     return {
       success: false,
-      reason: `Couldn't find the "${mode}" link on this page. Check the console for a list of header links seen.`
+      reason: `Couldn't find the "${mode}" link on this page. Return to your profile and refresh Instagram.`
     };
   }
 
@@ -303,10 +249,12 @@ async function openListAndWait(mode, timeout = 15000) {
   console.log(`[unfollowed.exe] ${mode} total from profile header: ${headerTotal}`);
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    dispatchFullClick(trigger);
+    if (request !== scanGeneration) return { success: false };
+    if (!getListDialog()) dispatchFullClick(trigger);
 
     const dialog = await waitForDialog(4000);
     if (dialog) {
+      openedListPath = dialog.matches('main, [role="main"]') ? location.pathname : null;
       return { success: true };
     }
 
@@ -330,6 +278,12 @@ async function openListAndWait(mode, timeout = 15000) {
 // with real mouse events instead.
 async function closeDialog() {
   if (!getListDialog()) return true;
+  if (getListDialog().matches('main, [role="main"]')) {
+    if (openedListPath !== location.pathname) return false;
+    openedListPath = null;
+    history.back();
+    return waitForDialogGone(4000);
+  }
 
   const strategies = [
     () => {
@@ -432,7 +386,7 @@ function dispatchFullClick(el) {
     el.dispatchEvent(new EventClass(type, opts));
   });
 
-  el.click(); // fallback, harmless if the above already worked
+  // The synthetic click above already activates toggle controls.
 }
 
 // ---------------------------------------------------------------------
@@ -440,72 +394,130 @@ function dispatchFullClick(el) {
 // ---------------------------------------------------------------------
 
 function getListDialog() {
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
-  if (dialogs.length <= 1) return dialogs[0] || null;
-
-  const linkCount = (d) => d.querySelectorAll('a[href^="/"]').length;
-  return dialogs.sort((a, b) => linkCount(b) - linkCount(a))[0];
-}
-
-function getElementAtCenter() {
-  const dialog = getListDialog();
-  if (dialog) {
-    const rect = dialog.getBoundingClientRect();
-    return document.elementFromPoint(
-      rect.left + rect.width / 2,
-      rect.top + rect.height / 2
-    );
+  const dialogs = Array.from(document.querySelectorAll(MODAL)).filter(visible);
+  if (dialogs.length) {
+    const links = node => node.querySelectorAll("a[href]").length;
+    return dialogs.sort((a, b) => links(b) - links(a))[0];
   }
-
-  const centerX = window.innerWidth / 2;
-  const centerY = window.innerHeight / 2;
-  return document.elementFromPoint(centerX, centerY);
+  if (!/^\/[\w.]+\/(followers|following)\/?$/.test(location.pathname)) return null;
+  // A previous, now hidden profile can remain mounted in compact layouts.
+  return Array.from(document.querySelectorAll('main, [role="main"]')).find(node =>
+    visible(node) && !Array.from(node.querySelectorAll(
+      'header a[href$="/following/"], header a[href$="/followers/"]'
+    )).some(visible)) || null;
 }
 
-function findScrollableParent(element) {
-  let current = element || document.body;
+// Inspect the ancestors of actual rows. A clipped list can have overflow:hidden
+// and still scroll programmatically. Never move the profile behind a modal.
+function listTargets(dialog) {
+  const candidates = new Map();
+  const seen = new Set();
+  function inspect(node) {
+    if (!node || seen.has(node) || node === document.body || node === document.documentElement) return;
+    seen.add(node);
+    if (node.clientHeight < 2 || node.scrollHeight <= node.clientHeight + 1) return;
+    const overflow = getComputedStyle(node).overflowY;
+    if (!/^(auto|scroll|overlay|hidden)$/.test(overflow)) return;
+    const links = (dialog.contains(node) ? node : dialog).querySelectorAll('a[href]').length;
+    candidates.set(node, {node, links, overflow});
+  }
+  for (const link of dialog.querySelectorAll("a[href]")) {
+    for (let n = link.parentElement; n && !seen.has(n); n = n.parentElement) {
+      inspect(n);
+      if (n === dialog) break;
+    }
+  }
+  if (!candidates.size) dialog.querySelectorAll('div, section, ul, ol, [role="list"]').forEach(inspect);
+  for (let n = dialog; n; n = n.parentElement) inspect(n);
+  const targets = [...candidates.values()].sort((a,b) =>
+    b.links - a.links || Number(a.overflow === "hidden") - Number(b.overflow === "hidden"));
+  if (dialog.matches('main, [role="main"]') && document.scrollingElement) {
+    targets.push({node:document.scrollingElement, overflow:"page"});
+  }
+  return targets;
+}
 
-  while (current && current !== document.documentElement) {
-    const style = getComputedStyle(current);
-    const hasScrollableContent = current.scrollHeight > current.clientHeight;
+function scrollList(dialog) {
+  diagnostics.steps++;
+  diagnostics.hidden = document.hidden;
+  diagnostics.width = window.innerWidth;
+  diagnostics.layout = !dialog ? "missing" : dialog.matches(MODAL) ? "dialog" : "page";
+  const targets = dialog ? listTargets(dialog) : [];
+  diagnostics.state = targets.length ? "End of list" : "No scroll range";
+  let blocked = false;
+  for (const {node, overflow} of targets) {
+    const before = node.scrollTop;
+    const range = node.scrollHeight - node.clientHeight;
+    if (before >= range - 1) continue;
+    const distance = Math.min(500, Math.ceil(node.clientHeight * 0.85));
+    node.scrollBy({top: distance, behavior: "instant"});
+    if (node.scrollTop <= before) node.scrollTop = before + distance;
+    diagnostics.position = Math.round(node.scrollTop);
+    diagnostics.range = range;
+    diagnostics.overflow = overflow;
+    if (node.scrollTop > before) {
+      diagnostics.moved++;
+      diagnostics.state = "Scrolling";
+      return false;
+    }
+    blocked = true;
+  }
+  if (blocked) diagnostics.state = "Scroll blocked";
+  return !!dialog && !blocked;
+}
 
-    if (
-      (style.overflowY === "auto" || style.overflowY === "scroll") &&
-      hasScrollableContent
-    ) {
-      return current;
+// A hidden page can have its timers batched for a minute. Request one
+// wake-up at a time from the extension worker while backgrounded.
+async function nextStep() {
+  if (document.hidden) {
+    try {
+      await Promise.race([chrome.runtime.sendMessage({ command: "scanTick" }), sleep(1500)]);
+      return;
+    } catch {} // Worker restarted. Fall back to the page timer.
+  }
+  await sleep(700);
+}
+
+
+async function runScan(generation) {
+  while (scanning && generation === scanGeneration) {
+    const scope = getListDialog();
+    if (scope) collectUsernames(scope);
+    const count = currentMode === "followers" ? followers.size : following.size;
+    const expected = getExpectedTotal(currentMode);
+    // Stop at the reported count before scrolling into suggested accounts.
+    if (expected > 0 && count >= expected) {
+      diagnostics.state = "Reached count";
+      return finishScan(true);
+    }
+    const atEnd = scrollList(scope);
+    if (count !== lastScannedCount) {
+      lastScannedCount = count;
+      lastGrowthAt = Date.now();
+      stuckCount = 0;
+    } else {
+      stuckCount++;
     }
 
-    current = current.parentElement;
+    // A suspended tab or a single delayed callback is never proof of EOF.
+    if (stuckCount >= 3 && Date.now() - lastGrowthAt >= STALL_TIMEOUT_MS) {
+      const approximate = !!atEnd && expected > 0 && count / expected >= MIN_COMPLETENESS;
+      return finishScan(approximate, approximate);
+    }
+    updateProgressTracking();
+    await nextStep();
   }
-
-  return document.scrollingElement || document.documentElement;
 }
 
-// The scrollable list inside the dialog. Reading only from here (instead of
-// the whole dialog) keeps header/nav links out of the results.
-function getListScope() {
-  const dialog = getListDialog();
-  if (!dialog) return null;
-
-  const scroller = findScrollableParent(getElementAtCenter());
-  if (scroller && dialog.contains(scroller) && scroller !== dialog) {
-    return scroller;
-  }
-  return dialog;
-}
-
-function collectUsernames() {
+function collectUsernames(scope = getListDialog()) {
   try {
-    // Only ever read from the open list. Falling back to the whole page
-    // would scoop up nav links like /explore/ and /reels/ as "users".
-    const scope = getListScope();
     if (!scope) return;
-
     const target = currentMode === "followers" ? followers : following;
 
-    scope.querySelectorAll('a[href^="/"]').forEach((link) => {
-      const href = link.getAttribute("href");
+
+    scope.querySelectorAll('a[href]').forEach((link) => {
+      if (link.origin !== location.origin) return;
+      const href = link.pathname;
       const match = href && href.match(/^\/([A-Za-z0-9_.]{1,30})\/?$/);
       if (!match) return;
 
@@ -513,10 +525,9 @@ function collectUsernames() {
       if (RESERVED_PATHS.has(username)) return;
       if (ownUsername && username === ownUsername) return;
 
-      target.add("@" + match[1]);
+      target.add("@" + username);
     });
 
-    updateProgressTracking();
   } catch (error) {
     console.error("Error in collectUsernames:", error);
   }
@@ -538,6 +549,7 @@ function updateProgressTracking() {
 
   chrome.runtime.sendMessage({
     command: "progressUpdate",
+    diagnostics,
     scanned: scannedCount,
     total: totalCount,
     mode: currentMode
@@ -614,8 +626,7 @@ function parseCountText(text) {
 }
 
 function finishScan(verified = false, approximate = false) {
-  clearInterval(scrollInterval);
-  scrollInterval = null;
+  scanning = false;
 
   collectUsernames();
 
@@ -629,6 +640,7 @@ function finishScan(verified = false, approximate = false) {
     },
     mode: currentMode,
     verified,
+    diagnostics,
     approximate,
     expectedTotal: getExpectedTotal(currentMode)
   });

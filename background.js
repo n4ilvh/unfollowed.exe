@@ -27,7 +27,11 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  console.log("Background received message:", message);
+  if (message.command === "scanTick" && sender.tab) {
+    setTimeout(() => sendResponse(true), 1000);
+    return true;
+  }
+
 
   if (message.command === "startFullScan") {
     beginScan(message.tabId, message.username, "full").then(sendResponse);
@@ -40,18 +44,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.command === "usernamesCollected") {
-    handleUsernamesCollected(message, sender);
+    handleUsernamesCollected(message, sender).then(() => sendResponse(true), async () => {
+      await failScan("Could not save scan results. Check available extension storage.");
+      sendResponse(false);
+    });
     return true;
   }
 
   if (message.command === "progressUpdate") {
-    forwardProgress(message, sender);
+    forwardProgress(message, sender).then(() => sendResponse(true), () => sendResponse(false));
     return true;
   }
 
   if (message.command === "scanError") {
     // Bubbled up from content.js (e.g. couldn't find/click the trigger).
-    failScan(message.error);
+    failScan(message.error).then(() => sendResponse(true));
     return true;
   }
 
@@ -62,7 +69,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.command === "resetScan") {
     stopScan().then(async () => {
-      await chrome.storage.local.remove(["followers", "following", "unfollow", "scanStatus", "scanStage", "scanError", "scanSession", "listUpdatedAt", "dataOwner", "scanHistory", "ignoredUsers", "scanWarnings", "scanProgress"]);
+      await chrome.storage.local.remove(["followers", "following", "unfollow", "scanStatus", "scanStage", "scanError", "scanSession", "listUpdatedAt", "dataOwner", "scanHistory", "ignoredUsers", "scanWarnings", "scanProgress", "scanDiagnostics"]);
       sendResponse({ ok: true });
     });
     return true;
@@ -99,37 +106,38 @@ async function beginScan(tabId, username, mode) {
   busy = true;
   scanState = { stage: firstMode, tabId };
   await chrome.storage.local.set({ scanSession: session, scanStatus: "scanning",
-    scanStage: firstMode, scanError: "", scanWarnings: {}, scanProgress: { scanned: 0, total: 0, mode: firstMode } });
+    scanStage: firstMode, scanDiagnostics: {mode: firstMode, state: "Opening list"}, scanError: "", scanWarnings: {}, scanProgress: { scanned: 0, total: 0, mode: firstMode } });
   await chrome.action.setBadgeText({ text: "..." });
   chrome.action.setBadgeBackgroundColor({ color: "#000080" });
-  openAndScan(tabId, firstMode);
+  openAndScan(session);
   return { started: true };
 }
 
-function openAndScan(tabId, mode) {
-  chrome.tabs.sendMessage(tabId, { command: "openList", mode }, (response) => {
-    if (chrome.runtime.lastError) {
-      failScan(
-        "Couldn't reach the Instagram tab. Make sure you're on your Instagram profile page, refresh it, and try again."
-      );
-      return;
+async function openAndScan(session) {
+  const {tabId, stage: mode, startedAt} = session;
+  async function current() {
+    const {scanSession} = await chrome.storage.local.get("scanSession");
+    return scanSession?.startedAt === startedAt && scanSession.stage === mode;
+  }
+  try {
+    const opened = await chrome.tabs.sendMessage(tabId, {command: "openList", mode});
+    if (!await current()) return;
+    if (!opened?.success) {
+      return failScan(opened?.reason || `Couldn't open the ${mode} list.`);
     }
-
-    if (!response?.success) {
-      failScan(response?.reason || `Couldn't open the ${mode} list.`);
-      return;
+    const reply = await chrome.tabs.sendMessage(tabId, {command: "startScrolling", mode});
+    if (!reply?.status && await current()) {
+      return failScan("The list opened but the scanner did not start. Refresh Instagram and retry.");
     }
-
-    chrome.tabs.sendMessage(tabId, {
-      command: "startScrolling",
-      mode
-    });
-  });
+  } catch {
+    if (await current()) await failScan("Lost contact with the Instagram tab. Refresh your profile and retry.");
+  }
 }
 
 async function handleUsernamesCollected(message, sender) {
   const { scanSession: session } = await chrome.storage.local.get("scanSession");
   if (!session || sender?.tab?.id !== session.tabId || message.mode !== session.stage) return;
+  await chrome.storage.local.set({scanDiagnostics: { mode: message.mode, ...message.diagnostics }});
   const list = message.data?.[message.mode];
   if (!Array.isArray(list)) return failScan("The scan did not return a valid list.");
   if (!message.verified) return failScan("Instagram stopped loading before enough accounts were collected. Previously saved lists were kept. Refresh the profile and try again.");
@@ -144,10 +152,10 @@ async function handleUsernamesCollected(message, sender) {
 
   if (session.mode === "full" && message.mode === "following") {
     session.stage = "followers";
-    await chrome.storage.local.set({ scanSession: session, scanStage: "followers" });
+    await chrome.storage.local.set({ scanSession: session, scanStage: "followers", scanDiagnostics: {mode: "followers", state: "Opening list"} });
     await closeAnyOpenDialog(session.tabId);
     const check = await chrome.storage.local.get("scanSession");
-    if (check.scanSession?.startedAt === session.startedAt && check.scanSession.stage === "followers") openAndScan(session.tabId, "followers");
+    if (check.scanSession?.startedAt === session.startedAt && check.scanSession.stage === "followers") openAndScan(session);
     return;
   }
 
@@ -241,7 +249,10 @@ async function failScan(errorText) {
 async function forwardProgress(message, sender) {
   const { scanSession } = await chrome.storage.local.get("scanSession");
   if (!scanSession || sender?.tab?.id !== scanSession.tabId || message.mode !== scanSession.stage) return;
-  await chrome.storage.local.set({ scanProgress: { scanned: message.scanned, total: message.total, mode: message.mode } });
+  await chrome.storage.local.set({
+    scanDiagnostics: {mode: message.mode, ...message.diagnostics},
+    scanProgress: { scanned: message.scanned, total: message.total, mode: message.mode }
+  });
   if (popupPort) {
     try { popupPort.postMessage({
       command: "progressUpdate",
